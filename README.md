@@ -23,6 +23,8 @@ build/router --in "YOUR_AUDIO_INPUT" --phones
 build/router --in "YOUR_AUDIO_INPUT" --phones --out "YOUR_SPEAKER" --fast
 ```
 
+Statt des Beispiels kann auch [NicheLooper](https://github.com/TheBigSchabowski/NicheLooper) auf dem Mac der Sender sein.
+
 Die App in `android/` mit Android Studio öffnen oder `./gradlew assembleRelease`. Sie findet den Mac von selbst, wenn
 beide im selben WLAN sind. macOS fragt beim ersten Mal nach dem Mikrofon und dem lokalen Netzwerk.
 `build/test_tone` schickt einen leisen Testton, ganz ohne Eingang.

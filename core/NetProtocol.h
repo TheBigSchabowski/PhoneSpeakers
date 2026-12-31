@@ -17,9 +17,9 @@
  */
 namespace net {
 
-constexpr uint16_t kPort = 47900;
+constexpr uint16_t kPort = 47800;
 constexpr int kBlock = 128;
-constexpr uint32_t kHello = 0x31485350, kPong = 0x31505350, kAudio = 0x31415350;
+constexpr uint32_t kHello = 0x31485854, kPong = 0x31505854, kAudio = 0x31415854;
 
 #pragma pack(push, 1)
 struct Hello {

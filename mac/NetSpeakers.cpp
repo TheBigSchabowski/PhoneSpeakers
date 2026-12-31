@@ -51,8 +51,7 @@ bool NetSpeakers::start(int rate, uint16_t port) {
     if (s < 0) {
         return false;
     }
-    const int on = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    // No SO_REUSEADDR: a second sender would silently take the phones away.
     // Voice queue on the Wi-Fi, ahead of downloads.
     const int voice = NET_SERVICE_TYPE_VO;
     setsockopt(s, SOL_SOCKET, SO_NET_SERVICE_TYPE, &voice, sizeof voice);
