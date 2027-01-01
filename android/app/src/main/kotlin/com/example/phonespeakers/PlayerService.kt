@@ -40,6 +40,11 @@ class PlayerService : Service() {
             return START_NOT_STICKY
         }
         showNotification(false)
+        if (running && intent?.action == ACTION_RESTART) {
+            // Andere Quelle oder neu gekoppelt.
+            lastUseful = SystemClock.elapsedRealtime()
+            startPlayer()
+        }
         if (!running) {
             running = true
             // Ohne Angabe sucht die App den Mac selbst; "host" ist für Tests per adb.
@@ -67,8 +72,15 @@ class PlayerService : Service() {
         val prefs = getSharedPreferences("box", Context.MODE_PRIVATE)
         if (!prefs.contains("id")) prefs.edit().putInt("id", Random.nextInt()).apply()
         Player.setSide(prefs.getInt("side", 1))
-        Player.setSafe(prefs.getBoolean("safe", true))
-        playing = Player.start(prefs.getInt("id", 1), Build.MODEL.take(30), host)
+        Player.setMode(Source.mode(prefs))
+        val id = prefs.getInt("id", 1)
+        val name = Build.MODEL.take(30)
+        val pc = if (Source.isPc(prefs)) PairedPc.load(prefs) else null
+        playing = when {
+            pc != null -> Player.startPaired(id, name, pc.hosts, pc.port, pc.key, PairedPc.secret(prefs), pc.token)
+            Source.isPc(prefs) -> false  // noch nicht gekoppelt
+            else -> Player.start(id, name, host)
+        }
     }
 
     // "Low latency" wirkt nur bei eingeschaltetem Bildschirm, der andere Modus auf
@@ -93,11 +105,13 @@ class PlayerService : Service() {
             val s = Player.stats()
             val connected = s[0] > 0
             val now = SystemClock.elapsedRealtime()
-            if (connected || visible) lastUseful = now
-            if (now - lastUseful > GIVE_UP_MS) {
-                stopSelf()  // vergessen: nicht die ganze Nacht nach dem Mac suchen
+            val sounding = s[8] > 0
+            if (sounding || visible) lastUseful = now
+            if (now - lastUseful > if (connected) SILENT_MS else GIVE_UP_MS) {
+                stopSelf()  // vergessen: nicht die ganze Nacht suchen oder auf Ton warten
                 return
             }
+            if (connected) PairedPc.tokenUsed(getSharedPreferences("box", Context.MODE_PRIVATE))
             if (connected != shownConnected) showNotification(connected)
             // Der Ausgang kann kurz belegt sein, etwa durch einen Anruf.
             if (!playing && ticks % 2 == 1) startPlayer()
@@ -130,7 +144,7 @@ class PlayerService : Service() {
         val notification = builder
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(getString(R.string.app_name))
-            .setContentText(if (connected) "Verbunden, spielt auch gesperrt weiter" else "Sucht den Mac …")
+            .setContentText(if (connected) "Verbunden, spielt auch gesperrt weiter" else "Sucht den Computer …")
             .setContentIntent(open)
             .setOngoing(true)
             .addAction(Notification.Action.Builder(R.drawable.ic_notification, "Beenden", stop).build())
@@ -144,8 +158,10 @@ class PlayerService : Service() {
 
     companion object {
         const val ACTION_STOP = "stop"
+        const val ACTION_RESTART = "restart"
         private const val CHANNEL = "play"
         private const val GIVE_UP_MS = 10 * 60 * 1000L
+        private const val SILENT_MS = 2 * 60 * 60 * 1000L
 
         // Beides nur im Haupt-Thread.
         var running = false

@@ -1,0 +1,12 @@
+[Unit]
+Description=Handys als verschlüsselte WLAN-Lautsprecher
+After=pipewire.service
+
+[Service]
+ExecStart=%h/.local/bin/phone-speakers run
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

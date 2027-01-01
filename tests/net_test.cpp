@@ -89,8 +89,8 @@ int main() {
     Receiver a, b;
     a.setSide(Receiver::kLeft);
     b.setSide(Receiver::kRight);
-    a.setSafe(true);
-    b.setSafe(true);
+    a.setMode(Receiver::kSafe);
+    b.setMode(Receiver::kSafe);
     a.start(1, "A", "127.0.0.1", 48000, 47812);
     b.start(2, "B", "127.0.0.1", 48000, 47813);
     const double w = 2 * M_PI * 441 / 44100, seconds = 14;  // period 100 frames

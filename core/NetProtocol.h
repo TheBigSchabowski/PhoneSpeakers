@@ -14,12 +14,16 @@
  *
  * All phones play a sample at captureNs + delayUs on the Mac's clock and are thereby
  * in sync with each other; the slowest phone sets delayUs.
+ *
+ * Linux sends exactly these messages too, but each one inside an encrypted packet of
+ * SecureLink.h.
  */
 namespace net {
 
 constexpr uint16_t kPort = 47800;
 constexpr int kBlock = 128;
 constexpr uint32_t kHello = 0x31485854, kPong = 0x31505854, kAudio = 0x31415854;
+constexpr uint32_t kBye = 0x31425854;  // encrypted only, both ways: closed on purpose
 
 #pragma pack(push, 1)
 struct Hello {

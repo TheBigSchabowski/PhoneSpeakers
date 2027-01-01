@@ -21,6 +21,7 @@
 
 #include "DriftSink.h"
 #include "NetProtocol.h"
+#include "SecureLink.h"
 
 inline int64_t localNs() {
     timespec t{};
@@ -28,10 +29,24 @@ inline int64_t localNs() {
     return t.tv_sec * 1000000000LL + t.tv_nsec;
 }
 
+/** The computer a phone is paired with, and what it needs to prove itself there. */
+struct Pairing {
+    std::vector<std::string> hosts;  // last known addresses; a broadcast finds new ones
+    uint16_t port = net::kPort;
+    secure::Key computer{};  // its public key, from the QR code
+    secure::Key secret{};    // this phone's own
+    bool pairing = false;    // token not used yet
+    secure::Token token{};
+};
+
 /**
- * Phone side: finds the Mac, keeps both clocks aligned, collects the blocks and hands
+ * Phone side: finds the computer, keeps both clocks aligned, collects the blocks and hands
  * out each sample exactly delayUs after the input delivered it. No Android in here;
- * tests/net_test.cpp runs it against NetSpeakers on the Mac.
+ * tests/net_test.cpp runs it against NetSpeakers on the Mac, tests/secure_test.cpp
+ * against Speakers on Linux.
+ *
+ * Started with a Pairing it listens to that one computer only and never to anything
+ * unencrypted. Without one it speaks the open protocol of the Mac.
  */
 class Receiver {
 public:
@@ -43,27 +58,21 @@ public:
     bool start(uint32_t id, const std::string& name, const std::string& host, double deviceRate,
                uint16_t port = net::kPort) {
         stop();
-        mSocket = socket(AF_INET, SOCK_DGRAM, 0);
-        if (mSocket < 0) {
-            return false;
+        mSecure = false;
+        mSearch.assign(1, address(host, port));
+        return open(id, name, deviceRate);
+    }
+
+    bool start(uint32_t id, const std::string& name, const Pairing& pairing, double deviceRate) {
+        stop();
+        mSecure = true;
+        mPairing = pairing;
+        mSearch.clear();
+        for (const std::string& host : pairing.hosts) {
+            mSearch.push_back(address(host, pairing.port));
         }
-        const int on = 1, tos = 0xB8;
-        setsockopt(mSocket, SOL_SOCKET, SO_BROADCAST, &on, sizeof on);
-        setsockopt(mSocket, IPPROTO_IP, IP_TOS, &tos, sizeof tos);
-        fcntl(mSocket, F_SETFL, O_NONBLOCK);
-        mId = id;
-        mName = name;
-        mPort = port;
-        mDeviceRate = deviceRate;
-        mSearch = {};
-        mSearch.sin_family = AF_INET;
-        mSearch.sin_port = htons(port);
-        if (host.empty() || inet_pton(AF_INET, host.c_str(), &mSearch.sin_addr) != 1) {
-            mSearch.sin_addr.s_addr = INADDR_BROADCAST;
-        }
-        mStop.store(false);
-        mThread = std::thread([this] { run(); });
-        return true;
+        mSearch.push_back(address("", pairing.port));
+        return open(id, name, deviceRate);
     }
 
     void stop() {
@@ -76,12 +85,46 @@ public:
         mSocket = -1;
         mReady.store(false);
         mConnected.store(false);
+        mPlaying.store(false);
+        mRefused.store(false);
     }
 
+private:
+    // Empty or not an address: everybody in this network.
+    static sockaddr_in address(const std::string& host, uint16_t port) {
+        sockaddr_in to{};
+        to.sin_family = AF_INET;
+        to.sin_port = htons(port);
+        if (host.empty() || inet_pton(AF_INET, host.c_str(), &to.sin_addr) != 1) {
+            to.sin_addr.s_addr = INADDR_BROADCAST;
+        }
+        return to;
+    }
+
+    bool open(uint32_t id, const std::string& name, double deviceRate) {
+        mSocket = socket(AF_INET, SOCK_DGRAM, 0);
+        if (mSocket < 0) {
+            return false;
+        }
+        const int on = 1, tos = 0xB8;
+        setsockopt(mSocket, SOL_SOCKET, SO_BROADCAST, &on, sizeof on);
+        setsockopt(mSocket, IPPROTO_IP, IP_TOS, &tos, sizeof tos);
+        fcntl(mSocket, F_SETFL, O_NONBLOCK);
+        mId = id;
+        mName = name;
+        mDeviceRate = deviceRate;
+        mStop.store(false);
+        mThread = std::thread([this] { run(); });
+        return true;
+    }
+
+public:
     void setSide(int side) { mSide.store(std::clamp(side, 0, 2)); }
     // Fast ignores short disturbances of the Wi-Fi (they are heard once and over), safe
-    // keeps enough distance for them.
-    void setSafe(bool safe) { mSafe.store(safe); }
+    // keeps enough distance for them. Music is for listening only: always far enough away
+    // for a Wi-Fi card that looks at other channels for a moment.
+    enum Mode { kFast = 0, kSafe = 1, kMusic = 2 };
+    void setMode(int mode) { mMode.store(std::clamp(mode, 0, 2)); }
 
     // Audio thread. out: stereo. heardNs: local time at which out[0] leaves the
     // speaker; nowNs: local time of the callback.
@@ -91,7 +134,7 @@ public:
         const float ahead = static_cast<float>((heardNs - nowNs) * 1e-6 + frames * 1000.0 / mDeviceRate);
         const float known = mAheadMs.load(std::memory_order_relaxed);
         mAheadMs.store(ahead > known ? ahead : known + (ahead - known) * 0.002f, std::memory_order_relaxed);
-        if (!mReady.load(std::memory_order_acquire)) {
+        if (!mReady.load(std::memory_order_acquire) || mIdle.load(std::memory_order_relaxed)) {
             return;
         }
         int64_t frame, captured;
@@ -123,12 +166,14 @@ public:
             done += n;
         }
         if (!complete) {
-            mGaps.fetch_add(1, std::memory_order_relaxed);
+            mOpenGaps.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
     struct Stats {
         bool connected = false;
+        bool playing = false;  // sound is arriving; a connected computer may be silent
+        bool refused = false;  // the computer does not know this phone (any more)
         double delayMs = 0, needMs = 0, outputMs = 0, roundTripMs = 0;
         uint32_t lost = 0, gaps = 0, speakers = 0;
         std::string mac;
@@ -136,6 +181,8 @@ public:
     Stats stats() {
         Stats s;
         s.connected = mConnected.load();
+        s.playing = mPlaying.load();
+        s.refused = mRefused.load();
         s.delayMs = mDelayUs.load() / 1000.0;
         s.needMs = mNeedMs.load();
         s.outputMs = mAheadMs.load();
@@ -150,34 +197,48 @@ public:
 
 private:
     static constexpr int kChunk = 512;
+    static constexpr double kMusicMs = 150;
     static constexpr size_t kSeconds = 12;            // history for the delay
     static constexpr int64_t kHelloEvery = 50000000;  // ns
     static constexpr int64_t kLostAfter = 1500000000;
+    // With encryption finding each other again takes longer, so it is worth waiting.
+    static constexpr int64_t kSecureLostAfter = 4000000000;
+    static constexpr int64_t kIdleAfter = 500000000;        // no sound: the computer plays nothing
+    static constexpr int64_t kHelloIdle = 250000000;        // then the radio may rest, too
+    static constexpr int64_t kInitEvery = 250000000;
+    static constexpr int64_t kInitRefused = 2000000000;
+    static constexpr int kInitsPerHandshake = 20;
 
     void run() {
 #ifdef __ANDROID__
         setpriority(PRIO_PROCESS, 0, -19);
 #endif
-        std::vector<uint8_t> packet(2048);
+        std::vector<uint8_t> packet(2048), content(2048);
         sockaddr_in mac{};
         bool found = false;
         int64_t lastHello = 0, lastAudio = 0, lastNeed = 0, lastHeard = 0;
         mNext = -1;
+        mIdle.store(false);
         forgetLateness();
         mTimes.clear();
+        mInits = 0;
         while (!mStop.load()) {
             int64_t now = localNs();
-            if (now - lastHello >= kHelloEvery) {
+            const bool resting = mSecure && found && now - lastAudio > 2000000000;
+            const int64_t every = !mSecure ? kHelloEvery
+                                  : !found ? (mRefused.load() ? kInitRefused : kInitEvery)
+                                  : resting ? kHelloIdle
+                                            : kHelloEvery;
+            if (now - lastHello >= every) {
                 lastHello = now;
-                net::Hello hello{net::kHello, mId, now, static_cast<uint32_t>(mNeedMs.load() * 1000),
-                                 static_cast<uint32_t>(std::max(0.0f, mAheadMs.load()) * 1000), mLost.load(),
-                                 mGaps.load(), static_cast<uint8_t>(mSide.load()), {}};
-                std::strncpy(hello.name, mName.c_str(), sizeof hello.name - 1);
-                const sockaddr_in& to = found ? mac : mSearch;
-                sendto(mSocket, &hello, sizeof hello, 0, reinterpret_cast<const sockaddr*>(&to), sizeof to);
+                if (mSecure && !found) {
+                    sendInit();
+                } else {
+                    sendHello(found ? mac : mSearch[0], now);
+                }
             }
             pollfd waiting{mSocket, POLLIN, 0};
-            const int64_t left = kHelloEvery - (localNs() - lastHello);
+            const int64_t left = every - (localNs() - lastHello);
             poll(&waiting, 1, static_cast<int>(std::clamp<int64_t>(left / 1000000 + 1, 1, 50)));
             for (;;) {
                 sockaddr_in from{};
@@ -185,48 +246,135 @@ private:
                 const ssize_t got = recvfrom(mSocket, packet.data(), packet.size(), 0,
                                              reinterpret_cast<sockaddr*>(&from), &size);
                 now = localNs();
-                if (got < 4) {
+                if (got < 0) {
                     break;
                 }
+                const uint8_t* data = packet.data();
+                size_t bytes = static_cast<size_t>(got);
+                if (mSecure) {
+                    if (!found) {
+                        if (readAccept(data, bytes)) {
+                            found = true;
+                            mac = from;
+                            lastHeard = now;
+                            lastHello = 0;  // the computer waits for proof that this is no replay
+                            remember(from);
+                        }
+                        continue;
+                    }
+                    bytes = mLink.open(content.data(), data, bytes);
+                    data = content.data();
+                }
+                if (bytes < 4) {
+                    continue;
+                }
                 uint32_t magic;
-                std::memcpy(&magic, packet.data(), 4);
-                if (magic == net::kPong && got == sizeof(net::Pong)) {
+                std::memcpy(&magic, data, 4);
+                if (magic == net::kPong && bytes == sizeof(net::Pong)) {
                     net::Pong pong;
-                    std::memcpy(&pong, packet.data(), sizeof pong);
+                    std::memcpy(&pong, data, sizeof pong);
                     if (!found) {
                         found = true;
                         mac = from;
-                        const std::lock_guard<std::mutex> lock(mMutex);
-                        char text[INET_ADDRSTRLEN] = "";
-                        inet_ntop(AF_INET, &from.sin_addr, text, sizeof text);
-                        mMac = text;
+                        remember(from);
                     }
-                    if (from.sin_addr.s_addr == mac.sin_addr.s_addr) {
+                    if (mSecure || from.sin_addr.s_addr == mac.sin_addr.s_addr) {
                         lastHeard = now;
                         mSpeakers.store(pong.receivers);
                         alignClock(pong, now);
                     }
-                } else if (magic == net::kAudio && found && from.sin_addr.s_addr == mac.sin_addr.s_addr) {
-                    if (take(packet.data(), static_cast<size_t>(got), now)) {
+                } else if (magic == net::kAudio && found &&
+                           (mSecure || from.sin_addr.s_addr == mac.sin_addr.s_addr)) {
+                    if (take(data, bytes, now)) {
                         lastAudio = now;
                     }
+                } else if (magic == net::kBye && mSecure) {
+                    lastHeard = now - kSecureLostAfter - 1;
                 }
             }
             if (now - lastNeed > 250000000) {
                 lastNeed = now;
                 updateNeed();
             }
-            mConnected.store(found && now - lastAudio < 500000000);
-            if (found && now - lastHeard > kLostAfter) {
+            const bool playing = found && now - lastAudio < kIdleAfter;
+            if (mSecure && !playing) {
+                mIdle.store(true);
+            }
+            mPlaying.store(playing);
+            mConnected.store(mSecure ? found : playing);
+            if (found && now - lastHeard > (mSecure ? kSecureLostAfter : kLostAfter)) {
                 // Sender closed or network changed: look again, with fresh clocks.
                 found = false;
+                mConnected.store(false);
+                mPlaying.store(false);
                 mReady.store(false);
                 mTimes.clear();
                 forgetLateness();
                 mNeedMs.store(0);
                 mNext = -1;
+                mInits = 0;
             }
         }
+        if (mSecure && found) {
+            sendSealed(&net::kBye, sizeof net::kBye, mac);
+        }
+    }
+
+    void remember(const sockaddr_in& from) {
+        char text[INET_ADDRSTRLEN] = "";
+        inet_ntop(AF_INET, &from.sin_addr, text, sizeof text);
+        const std::lock_guard<std::mutex> lock(mMutex);
+        mMac = text;
+    }
+
+    void sendHello(const sockaddr_in& to, int64_t now) {
+        net::Hello hello{net::kHello, mId, now, static_cast<uint32_t>(mNeedMs.load() * 1000),
+                         static_cast<uint32_t>(std::max(0.0f, mAheadMs.load()) * 1000), mLost.load(),
+                         mGaps.load(), static_cast<uint8_t>(mSide.load()), {}};
+        std::strncpy(hello.name, mName.c_str(), sizeof hello.name - 1);
+        if (mSecure) {
+            sendSealed(&hello, sizeof hello, to);
+        } else {
+            sendto(mSocket, &hello, sizeof hello, 0, reinterpret_cast<const sockaddr*>(&to), sizeof to);
+        }
+    }
+
+    void sendSealed(const void* plain, size_t size, const sockaddr_in& to) {
+        uint8_t sealed[256];
+        const size_t bytes = mLink.seal(sealed, plain, size);
+        sendto(mSocket, sealed, bytes, 0, reinterpret_cast<const sockaddr*>(&to), sizeof to);
+    }
+
+    // The same message again until an answer comes, a new one every few seconds.
+    void sendInit() {
+        if (mInits++ % kInitsPerHandshake == 0) {
+            secure::InitInfo info{mId, static_cast<uint8_t>(mPairing.pairing), mPairing.token, {}};
+            std::strncpy(info.name, mName.c_str(), sizeof info.name - 1);
+            std::memcpy(mInit, &secure::kInit, 4);
+            mHandshake.writeFirst(mInit + 4, secure::KeyPair::from(mPairing.secret), mPairing.computer, &info,
+                                  sizeof info);
+        }
+        for (const sockaddr_in& to : mSearch) {
+            sendto(mSocket, mInit, sizeof mInit, 0, reinterpret_cast<const sockaddr*>(&to), sizeof to);
+        }
+    }
+
+    // Only the computer from the QR code can write this, and only as an answer to mInit.
+    bool readAccept(const uint8_t* data, size_t size) {
+        secure::AcceptInfo info;
+        if (mInits == 0 || size != secure::kAcceptBytes || std::memcmp(data, &secure::kAccept, 4) != 0 ||
+            !mHandshake.readSecond(data + 4, size - 4, &info, sizeof info)) {
+            return false;
+        }
+        mRefused.store(info.status != secure::AcceptInfo::kWelcome);
+        if (info.status != secure::AcceptInfo::kWelcome) {
+            mInits = 0;  // that handshake is used up
+            return false;
+        }
+        secure::Key send, receive;
+        mHandshake.split(send, receive);
+        mLink = secure::Link(info.session, send, receive);
+        return true;
     }
 
     // The exchange with the shortest round trip in the last seconds is the least
@@ -268,6 +416,14 @@ private:
             mNext = head.frame;
             forgetLateness();
         }
+        const bool resumed = mIdle.load(std::memory_order_relaxed);
+        // Whether silence was a gap or the end of the music is known once it goes on.
+        const uint32_t gaps = mOpenGaps.exchange(0, std::memory_order_relaxed);
+        if (resumed) {
+            forgetLateness();  // the first packets wake the Wi-Fi up and are no measure
+        } else {
+            mGaps.fetch_add(gaps, std::memory_order_relaxed);
+        }
         if (head.frame < mNext) {
             return true;  // overtaken, its content came with the packet after it
         }
@@ -289,7 +445,9 @@ private:
             }
             write(fade, n, mNext);
             mNext += n;
-            mLost.fetch_add(1, std::memory_order_relaxed);
+            if (!resumed) {
+                mLost.fetch_add(1, std::memory_order_relaxed);
+            }
         }
         write(current, head.frames, head.frame);
         mNext = head.frame + head.frames;
@@ -307,6 +465,7 @@ private:
             note(late + head.frames * 1000.0 / mRate);
         }
         note(late);
+        mIdle.store(false, std::memory_order_relaxed);
         mReady.store(true, std::memory_order_release);
         return true;
     }
@@ -351,15 +510,17 @@ private:
         if (mSeconds.empty()) {
             return;
         }
-        const bool safe = mSafe.load();
+        const int mode = mMode.load();
+        const bool safe = mode != kFast;
         std::vector<float> late;
         for (const Second& second : mSeconds) {
             late.push_back(safe ? second.all : second.most);
         }
         std::sort(late.begin(), late.end());
         const size_t ignored = safe ? 0 : late.size() / 6;
-        const double need = late[late.size() - 1 - ignored] + mAheadMs.load() +
-                            DriftSink::kTaps / 2 * 1000.0 / mRate + 1.0;
+        const double measured = late[late.size() - 1 - ignored] + mAheadMs.load() +
+                                DriftSink::kTaps / 2 * 1000.0 / mRate + 1.0;
+        const double need = mode == kMusic ? std::max(measured, kMusicMs) : measured;
         const double now = mNeedMs.load();
         mSettled = now - need > 8.0 ? mSettled + 1 : 0;
         // Up at once. Down so slowly that the pitch does not move audibly, unless there
@@ -385,14 +546,23 @@ private:
     uint32_t mId = 0;
     std::string mName, mMac;
     std::mutex mMutex;
-    uint16_t mPort = 0;
-    sockaddr_in mSearch{};
+    std::vector<sockaddr_in> mSearch;
     double mDeviceRate = 48000, mRate = 44100;
     std::thread mThread;
-    std::atomic<bool> mStop{false}, mReady{false}, mConnected{false}, mSafe{false};
+    std::atomic<bool> mStop{false}, mReady{false}, mConnected{false};
+    std::atomic<int> mMode{kFast};
+    std::atomic<bool> mPlaying{false}, mRefused{false}, mIdle{false};
     std::atomic<int> mSide{kStereo};
 
+    // Set before the threads start.
+    bool mSecure = false;
+    Pairing mPairing;
+
     // Network thread.
+    secure::Handshake mHandshake;
+    secure::Link mLink;
+    uint8_t mInit[secure::kInitBytes] = {};
+    int mInits = 0;
     std::vector<Time> mTimes;
     std::vector<float> mSecond;
     std::vector<Second> mSeconds;
@@ -404,7 +574,7 @@ private:
     DriftSink mLeft, mRight;
     std::atomic<uint32_t> mClockSeq{0};
     std::atomic<int64_t> mClockFrame{0}, mClockNs{0}, mOffsetNs{0};
-    std::atomic<uint32_t> mDelayUs{0}, mLost{0}, mGaps{0}, mSpeakers{0};
+    std::atomic<uint32_t> mDelayUs{0}, mLost{0}, mGaps{0}, mOpenGaps{0}, mSpeakers{0};
     std::atomic<float> mAheadMs{0}, mNeedMs{0}, mRoundTripMs{0};
 
     float mOutLeft[kChunk], mOutRight[kChunk];  // audio thread
