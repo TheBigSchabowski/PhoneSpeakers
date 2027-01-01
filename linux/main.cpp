@@ -1,9 +1,11 @@
-// Makes paired Android phones a loudspeaker of this computer. They show up in PipeWire as
-// an output called "Handy-Lautsprecher" while at least one of them is connected.
+// Makes paired Android phones and Macs a loudspeaker of this computer. They show up in PipeWire
+// as an output called "WLAN-Lautsprecher" while at least one of them is connected.
 //
 //   phone-speakers run              the service itself
 //   phone-speakers pair             shows a QR code and waits for the phone
+//   phone-speakers pair --link      the same code as text, for a Mac
 //   phone-speakers status           who is connected, and how well
+//   phone-speakers watch            the same as JSON, a line for every change; for a status bar
 //   phone-speakers forget NAME      a phone has to be paired again
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -138,7 +140,7 @@ public:
         pw_thread_loop_lock(mLoop);
         pw_properties* props = pw_properties_new(
                 PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CLASS, "Audio/Sink", PW_KEY_NODE_NAME, "phone-speakers",
-                PW_KEY_NODE_DESCRIPTION, "Handy-Lautsprecher", PW_KEY_NODE_VIRTUAL, "true", PW_KEY_NODE_LATENCY,
+                PW_KEY_NODE_DESCRIPTION, "WLAN-Lautsprecher", PW_KEY_NODE_VIRTUAL, "true", PW_KEY_NODE_LATENCY,
                 "128/48000", PW_KEY_DEVICE_ICON_NAME, "phone",
                 // Below real devices: becomes the default only when somebody chooses it.
                 PW_KEY_PRIORITY_SESSION, "50", PW_KEY_PRIORITY_DRIVER, "1", nullptr);
@@ -157,7 +159,7 @@ public:
         mBroken.store(false);
         mReported = -1;
         mPosition = nullptr;
-        mStream = pw_stream_new_simple(pw_thread_loop_get_loop(mLoop), "Handy-Lautsprecher", props, &events, this);
+        mStream = pw_stream_new_simple(pw_thread_loop_get_loop(mLoop), "WLAN-Lautsprecher", props, &events, this);
         bool good = mStream != nullptr;
         if (good) {
             uint8_t buffer[1024];
@@ -341,6 +343,9 @@ public:
         if (mWaiting >= 0) {
             close(mWaiting);
         }
+        for (const Watcher& watcher : mWatchers) {
+            close(watcher.client);
+        }
     }
 
     void serve(int milliseconds, Speakers& speakers, Store& store, const Sink& sink, const secure::KeyPair& me, uint16_t port) {
@@ -365,6 +370,11 @@ public:
                                     "&h=" + localAddresses() + "&n=" + escaped(hostName()) + "\n");
                 fcntl(client, F_SETFL, O_NONBLOCK);
                 mWaiting = client;  // hears about the result
+                return;
+            }
+            if (command == "watch" && mWatchers.size() < 16) {
+                mWatchers.push_back({client, ""});
+                mTold = 0;
                 return;
             }
             if (command == "status") {
@@ -400,12 +410,67 @@ public:
             }
         }
         mPairedName.clear();
+        tellWatchers(speakers, sink);
     }
 
     void paired(const std::string& name) { mPairedName = name; }
 
 private:
     static void say(int client, const std::string& text) { send(client, text.data(), text.size(), MSG_NOSIGNAL); }
+
+    struct Watcher {
+        int client;
+        std::string last;
+    };
+
+    // At most once a second, and only what is new.
+    void tellWatchers(Speakers& speakers, const Sink& sink) {
+        timespec now{};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (mWatchers.empty() || now.tv_sec == mTold) {
+            return;
+        }
+        mTold = now.tv_sec;
+        const std::string text = json(speakers, sink);
+        std::erase_if(mWatchers, [&](Watcher& watcher) {
+            char byte;
+            bool gone = recv(watcher.client, &byte, 1, MSG_DONTWAIT) == 0;
+            if (!gone && watcher.last != text) {
+                watcher.last = text;
+                // One that does not read any more is dropped rather than waited for.
+                gone = send(watcher.client, text.data(), text.size(), MSG_NOSIGNAL | MSG_DONTWAIT) != static_cast<ssize_t>(text.size());
+            }
+            if (gone) {
+                close(watcher.client);
+            }
+            return gone;
+        });
+    }
+
+    static std::string json(Speakers& speakers, const Sink& sink) {
+        const auto quoted = [](const std::string& text) {
+            std::string out = "\"";
+            for (const char c : text) {
+                if (c == '"' || c == '\\') out += '\\';
+                out += static_cast<unsigned char>(c) < 32 ? ' ' : c;
+            }
+            return out + "\"";
+        };
+        const auto phones = speakers.phones();
+        std::ostringstream out;
+        out << "{\"running\":true,\"playing\":" << (sink.streaming() ? "true" : "false")
+            << ",\"delay\":" << std::lround(speakers.delaySeconds() * 1000) << ",\"phones\":[";
+        bool first = true;
+        for (const auto& phone : speakers.paired()) {
+            const auto on = std::find_if(phones.begin(), phones.end(), [&](const auto& p) { return p.key == phone.key; });
+            const bool connected = on != phones.end();
+            out << (first ? "" : ",") << "{\"name\":" << quoted(phone.name) << ",\"connected\":" << (connected ? "true" : "false")
+                << ",\"gaps\":" << (connected ? on->gaps : 0) << "}";
+            first = false;
+        }
+        out << "]}\n";
+        return out.str();
+    }
 
     static std::string status(Speakers& speakers, const Sink& sink) {
         std::ostringstream out;
@@ -436,6 +501,8 @@ private:
     }
 
     int mSocket = -1, mWaiting = -1;
+    std::vector<Watcher> mWatchers;
+    time_t mTold = 0;
     std::string mPairedName;
 };
 
@@ -501,11 +568,14 @@ int run(uint16_t port) {
 
 // ---- Commands ---------------------------------------------------------------------------
 
-int ask(const std::string& command) {
+int ask(const std::string& command, bool quiet = false) {
     sockaddr_un address;
     const int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (!socketAddress(address) || connect(s, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0) {
-        fprintf(stderr, "Der Dienst läuft nicht: systemctl --user start phone-speakers\n");
+        if (!quiet) {
+            fprintf(stderr, "Der Dienst läuft nicht: systemctl --user start phone-speakers\n");
+        }
+        close(s);
         return -1;
     }
     (void)!::write(s, command.data(), command.size());
@@ -518,7 +588,32 @@ std::string line(int s) {
     return text;
 }
 
+// Never ends by itself: waits for the service when it is off.
+int watch() {
+    bool told = false;
+    for (;;) {
+        const int s = ask("watch\n", true);
+        if (s >= 0) {
+            for (std::string text; !(text = line(s)).empty();) {
+                if (printf("%s\n", text.c_str()) < 0 || fflush(stdout) != 0) return 1;
+            }
+            close(s);
+            told = false;
+        }
+        if (!told) {
+            if (puts("{\"running\":false,\"playing\":false,\"delay\":0,\"phones\":[]}") < 0 || fflush(stdout) != 0) return 1;
+            told = true;
+        }
+        sleep(2);
+    }
+}
+
 int pair(const std::string& image) {
+    // Interrupted, it still takes the code off the disk.
+    struct sigaction stop{};
+    stop.sa_handler = [](int) {};
+    sigaction(SIGTERM, &stop, nullptr);
+    sigaction(SIGINT, &stop, nullptr);
     const int s = ask("pair\n");
     if (s < 0) {
         return 1;
@@ -543,17 +638,25 @@ int pair(const std::string& image) {
         waitpid(child, &result, 0);
         return result == 0;
     };
-    const mode_t before = umask(0077);
-    const bool drawn = image.empty() ? draw({"qrencode", "-t", "ansiutf8", "-m", "2"})
-                                     : draw({"qrencode", "-t", "PNG", "-s", "10", "-m", "4", "-o", image.c_str()});
-    umask(before);
-    if (!drawn) {
-        printf("%s\n\n(Mit installiertem qrencode erscheint hier ein QR-Code.)\n", link.c_str());
+    if (image == "--link") {
+        // Closed right away: "phone-speakers pair --link | ssh mac pbcopy" waits for the end.
+        printf("%s\n", link.c_str());
+        fflush(stdout);
+        dup2(STDERR_FILENO, STDOUT_FILENO);
+        printf("Diesen Code am Mac in „Mac-Lautsprecher“ einfügen. Er gilt 5 Minuten.\n");
+    } else {
+        const mode_t before = umask(0077);
+        const bool drawn = image.empty() ? draw({"qrencode", "-t", "ansiutf8", "-m", "2"})
+                                         : draw({"qrencode", "-t", "PNG", "-s", "10", "-m", "4", "-o", image.c_str()});
+        umask(before);
+        if (!drawn) {
+            printf("%s\n\n(Mit installiertem qrencode erscheint hier ein QR-Code.)\n", link.c_str());
+        }
+        printf("In der App „Handy-Lautsprecher“ auf „Mit PC koppeln“ tippen und den Code scannen. Er gilt 5 Minuten.\n");
     }
-    printf("In der App „Handy-Lautsprecher“ auf „Mit PC koppeln“ tippen und den Code scannen. Er gilt 5 Minuten.\n");
     fflush(stdout);
     const std::string result = line(s);
-    if (!image.empty()) {
+    if (!image.empty() && image != "--link") {
         unlink(image.c_str());
     }
     if (result.starts_with("paired ")) {
@@ -584,7 +687,8 @@ int main(int argc, char** argv) {
     }
     if (command == "pair") return pair(value);
     if (command == "status") return simple("status\n");
+    if (command == "watch") return watch();
     if (command == "forget" && !value.empty()) return simple("forget " + value + "\n");
-    fprintf(stderr, "phone-speakers run | pair [bild.png] | status | forget NAME\n");
+    fprintf(stderr, "phone-speakers run | pair [bild.png | --link] | status | watch | forget NAME\n");
     return 2;
 }
