@@ -3,6 +3,7 @@
 #include <oboe/Oboe.h>
 
 #include <memory>
+#include <optional>
 
 #include "Receiver.h"
 
@@ -18,6 +19,15 @@ public:
         mId = id;
         mName = std::move(name);
         mHost = std::move(host);
+        mPairing.reset();
+        return open();
+    }
+
+    bool start(uint32_t id, std::string name, Pairing pairing) {
+        stop();
+        mId = id;
+        mName = std::move(name);
+        mPairing = std::move(pairing);
         return open();
     }
 
@@ -118,7 +128,8 @@ private:
             return false;
         }
         mStream->setBufferSizeInFrames(mStream->getFramesPerBurst() * 2);
-        if (!mReceiver.start(mId, mName, mHost, mStream->getSampleRate())) {
+        const double rate = mStream->getSampleRate();
+        if (!(mPairing ? mReceiver.start(mId, mName, *mPairing, rate) : mReceiver.start(mId, mName, mHost, rate))) {
             closeStream();
             return false;
         }
@@ -139,6 +150,7 @@ private:
     Receiver mReceiver;
     uint32_t mId = 0;
     std::string mName, mHost;
+    std::optional<Pairing> mPairing;
     // Audio thread: local time of the stream's frame 0 at the speaker.
     int64_t mCalls = 0;
     double mZero = 0;
@@ -155,6 +167,15 @@ std::string text(JNIEnv* env, jstring s) {
     return result;
 }
 
+template <size_t N>
+bool bytes(JNIEnv* env, jbyteArray from, std::array<uint8_t, N>& to) {
+    if (!from || env->GetArrayLength(from) != static_cast<jsize>(N)) {
+        return false;
+    }
+    env->GetByteArrayRegion(from, 0, N, reinterpret_cast<jbyte*>(to.data()));
+    return true;
+}
+
 }  // namespace
 
 extern "C" {
@@ -163,21 +184,49 @@ JNIEXPORT jboolean JNICALL Java_com_example_phonespeakers_Player_start(JNIEnv* e
                                                                  jstring host) {
     return gPlayer.start(static_cast<uint32_t>(id), text(env, name), text(env, host));
 }
+// hosts: separated by commas. token: null once the phone is paired.
+JNIEXPORT jboolean JNICALL Java_com_example_phonespeakers_Player_startPaired(JNIEnv* env, jobject, jint id, jstring name,
+                                                                       jstring hosts, jint port, jbyteArray computer,
+                                                                       jbyteArray secret, jbyteArray token) {
+    Pairing pairing;
+    pairing.port = static_cast<uint16_t>(port);
+    if (!bytes(env, computer, pairing.computer) || !bytes(env, secret, pairing.secret)) {
+        return false;
+    }
+    pairing.pairing = bytes(env, token, pairing.token);
+    const std::string list = text(env, hosts);
+    for (size_t at = 0; at < list.size();) {
+        const size_t end = std::min(list.find(',', at), list.size());
+        if (end > at && pairing.hosts.size() < 4) {
+            pairing.hosts.push_back(list.substr(at, end - at));
+        }
+        at = end + 1;
+    }
+    return gPlayer.start(static_cast<uint32_t>(id), text(env, name), std::move(pairing));
+}
+JNIEXPORT jbyteArray JNICALL Java_com_example_phonespeakers_Player_newSecret(JNIEnv* env, jobject) {
+    const secure::KeyPair pair = secure::KeyPair::random();
+    jbyteArray result = env->NewByteArray(32);
+    env->SetByteArrayRegion(result, 0, 32, reinterpret_cast<const jbyte*>(pair.secret.data()));
+    return result;
+}
 JNIEXPORT void JNICALL Java_com_example_phonespeakers_Player_stop(JNIEnv*, jobject) { gPlayer.stop(); }
 JNIEXPORT void JNICALL Java_com_example_phonespeakers_Player_setSide(JNIEnv*, jobject, jint side) {
     gPlayer.receiver().setSide(side);
 }
-JNIEXPORT void JNICALL Java_com_example_phonespeakers_Player_setSafe(JNIEnv*, jobject, jboolean safe) {
-    gPlayer.receiver().setSafe(safe);
+JNIEXPORT void JNICALL Java_com_example_phonespeakers_Player_setMode(JNIEnv*, jobject, jint mode) {
+    gPlayer.receiver().setMode(mode);
 }
-// connected, delay, need, output, round trip, lost, gaps, speakers
+// connected, delay, need, output, round trip, lost, gaps, speakers, playing, refused
 JNIEXPORT jfloatArray JNICALL Java_com_example_phonespeakers_Player_stats(JNIEnv* env, jobject) {
     const auto s = gPlayer.receiver().stats();
     const jfloat values[] = {s.connected ? 1.0f : 0.0f, static_cast<float>(s.delayMs), static_cast<float>(s.needMs),
                              static_cast<float>(s.outputMs), static_cast<float>(s.roundTripMs),
-                             static_cast<float>(s.lost), static_cast<float>(s.gaps), static_cast<float>(s.speakers)};
-    jfloatArray result = env->NewFloatArray(8);
-    env->SetFloatArrayRegion(result, 0, 8, values);
+                             static_cast<float>(s.lost), static_cast<float>(s.gaps), static_cast<float>(s.speakers),
+                             s.playing ? 1.0f : 0.0f, s.refused ? 1.0f : 0.0f};
+    constexpr jsize count = sizeof values / sizeof values[0];
+    jfloatArray result = env->NewFloatArray(count);
+    env->SetFloatArrayRegion(result, 0, count, values);
     return result;
 }
 JNIEXPORT jstring JNICALL Java_com_example_phonespeakers_Player_describe(JNIEnv* env, jobject) {

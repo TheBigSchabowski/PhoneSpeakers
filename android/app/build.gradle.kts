@@ -6,18 +6,22 @@ kotlin {
     jvmToolchain(21)
 }
 
+// Eigene App-ID und eigener Schlüssel, ohne sie ins Repo zu schreiben:
+//   ./gradlew assembleRelease -PappId=… -PkeyFile=/pfad/name.jks   (Passwort daneben in name.pass)
+val keyFile = providers.gradleProperty("keyFile").orNull?.let(::File)
+
 android {
     namespace = "com.example.phonespeakers"
     compileSdk = 36
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
-        applicationId = "com.example.phonespeakers"
+        applicationId = providers.gradleProperty("appId").getOrElse("com.example.phonespeakers")
         // 23 = Android 6: auch alte Handys sollen noch als Lautsprecher taugen.
         minSdk = 23
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
         }
@@ -32,10 +36,22 @@ android {
         prefab = true
     }
 
+    signingConfigs {
+        if (keyFile != null) {
+            create("own") {
+                val pass = File(keyFile.path.removeSuffix(".jks") + ".pass").readText().trim()
+                storeFile = keyFile
+                storePassword = pass
+                keyAlias = "phonespeakers"
+                keyPassword = pass
+            }
+        }
+    }
+
     buildTypes {
         // Auch die Testversion mit schnellem Code: der Ton läuft im Takt von 2 ms.
         release {
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName(if (keyFile != null) "own" else "debug")
         }
     }
 
@@ -49,4 +65,7 @@ android {
 
 dependencies {
     implementation("com.google.oboe:oboe:1.11.2")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    // Neuere Fassungen von zxing laufen erst ab Android 7.
+    implementation("com.google.zxing:core") { version { strictly("3.3.0") } }
 }
