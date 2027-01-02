@@ -1,7 +1,7 @@
 # PhoneSpeakers
 
-Android-Handys als kabellose Lautsprecher für Linux und den Mac, mit so wenig Verzögerung, dass man darüber Gitarre üben
-kann. Unter Linux verschlüsselt und als ganz normales Ausgabegerät für alle Programme. Für den Mac ein kleines Routing-Beispiel, das denselben Eingang gleichzeitig auf Handys, Bluetooth-Boxen und Kabel-Ausgänge
+Android-Handys und Macs als kabellose Lautsprecher für Linux, mit so wenig Verzögerung, dass man darüber Gitarre üben
+kann, verschlüsselt und als ganz normales Ausgabegerät für alle Programme. Für den Mac als Sender ein kleines Routing-Beispiel, das denselben Eingang gleichzeitig auf Handys, Bluetooth-Boxen und Kabel-Ausgänge
 verteilt. Gedacht als Bausteine für eigene Projekte, nicht als fertiges Produkt.
 
 - **Schnell:** auf einem Pixel 9 im normalen WLAN 25–32 ms („Schnell“, mit gelegentlichem Knacken) oder 38–46 ms
@@ -12,7 +12,7 @@ verteilt. Gedacht als Bausteine für eigene Projekte, nicht als fertiges Produkt
 - **Alte Handys:** gebaut für Android ab Version 6 (auf alten Geräten noch nicht getestet).
 
 > **Vom Mac geht der Ton unverschlüsselt und ohne Anmeldung durchs lokale Netz.** Wer im selben WLAN ist, kann mithören.
-> Nur im eigenen Netz benutzen. Von Linux geht er immer verschlüsselt und nur an gekoppelte Handys.
+> Nur im eigenen Netz benutzen. Von Linux geht er immer verschlüsselt und nur an gekoppelte Geräte.
 
 ## Linux
 
@@ -25,16 +25,36 @@ phone-speakers pair              # zeigt einen QR-Code
 ```
 
 Die App öffnen, auf „Mit PC koppeln“ tippen, Code scannen. Solange ein Handy verbunden ist, gibt es in den
-Toneinstellungen das Gerät **Handy-Lautsprecher**. Es meldet seine Verzögerung, damit Videos zum Ton passen.
+Toneinstellungen das Gerät **WLAN-Lautsprecher**. Es meldet seine Verzögerung, damit Videos zum Ton passen.
 
 | Befehl | |
 |---|---|
 | `phone-speakers status` | wer verbunden ist, Verzögerung, verlorene Pakete |
-| `phone-speakers forget NAME` | ein Handy aussperren |
+| `phone-speakers watch` | dasselbe laufend als JSON, etwa für eine Statusleiste |
+| `phone-speakers forget NAME` | ein Handy oder einen Mac aussperren |
 | `systemctl --user enable phone-speakers` | bei jeder Anmeldung starten |
 
 Eine Firewall muss UDP-Port 47800 aus dem eigenen Netz durchlassen, zum Beispiel
 `sudo ufw allow proto udp from YOUR_NETWORK to any port 47800`.
+
+### Der Mac als Lautsprecher
+
+Ab macOS 13. Auf dem Mac bauen, die Xcode-Kommandozeilenwerkzeuge reichen:
+
+```sh
+APP_ID=YOUR_APP_ID mac/build-app.sh
+cp -R build/Mac-Lautsprecher.app /Applications/
+open /Applications/Mac-Lautsprecher.app
+```
+
+macOS fragt nach dem lokalen Netzwerk, das muss erlaubt sein. Dann am PC `phone-speakers pair --link` ausführen und den
+Code in der App einfügen, oder mit SSH-Zugang gleich in die Zwischenablage des Macs legen:
+`phone-speakers pair --link | ssh YOUR_MAC pbcopy`.
+
+Die App sitzt in der Menüleiste und spielt über die Ausgabe, die in macOS gewählt ist. Mit den eingebauten Lautsprechern
+eines MacBook Air waren es 41 ms („Schnell“), 50 ms („Stabil“) und 150 ms („Musik“), davon 21 ms für die Lautsprecher
+selbst. Solange nichts spielt, darf der Mac schlafen. Noch nicht getestet: Bluetooth und Kopfhörer am Mac, und Mac und
+Handy gleichzeitig.
 
 ### Verschlüsselung
 
@@ -44,7 +64,7 @@ eine Aufnahme lässt sich auch später nicht entschlüsseln. Veränderte und wie
 Der QR-Code enthält den öffentlichen Schlüssel des PCs und einen Einmal-Code: fünf Minuten gültig, nach dem Koppeln
 wertlos. Die Umsetzung besteht die öffentlichen Testvektoren, wurde aber nicht von Dritten geprüft.
 
-## Mac
+## Mac als Sender
 
 ```sh
 ./build.sh                       # braucht die Xcode-Kommandozeilenwerkzeuge
@@ -64,6 +84,7 @@ beide im selben WLAN sind. macOS fragt beim ersten Mal nach dem Mikrofon und dem
 | Wo | Was |
 |---|---|
 | `YOUR_AUDIO_INPUT`, `YOUR_SPEAKER` | Gerätenamen aus `router --list` |
+| `YOUR_MAC`, `YOUR_APP_ID` | SSH-Name des Macs, eigene App-ID für `mac/build-app.sh` |
 | `YOUR_NETWORK` | eigenes Heimnetz, zum Beispiel `192.168.1.0/24` |
 | `com.example.phonespeakers` | eigene App-ID (`android/app/build.gradle.kts`, Kotlin-Pakete, JNI-Namen in `player.cpp`) |
 | `app_name` | Name der App (`res/values/strings.xml`) |

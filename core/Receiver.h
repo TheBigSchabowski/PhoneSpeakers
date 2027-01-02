@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -87,6 +89,7 @@ public:
         mConnected.store(false);
         mPlaying.store(false);
         mRefused.store(false);
+        mBlocked.store(false);
     }
 
 private:
@@ -109,6 +112,10 @@ private:
         const int on = 1, tos = 0xB8;
         setsockopt(mSocket, SOL_SOCKET, SO_BROADCAST, &on, sizeof on);
         setsockopt(mSocket, IPPROTO_IP, IP_TOS, &tos, sizeof tos);
+#ifdef __APPLE__
+        const int voice = NET_SERVICE_TYPE_VO;
+        setsockopt(mSocket, SOL_SOCKET, SO_NET_SERVICE_TYPE, &voice, sizeof voice);
+#endif
         fcntl(mSocket, F_SETFL, O_NONBLOCK);
         mId = id;
         mName = name;
@@ -174,6 +181,7 @@ public:
         bool connected = false;
         bool playing = false;  // sound is arriving; a connected computer may be silent
         bool refused = false;  // the computer does not know this phone (any more)
+        bool blocked = false;  // macOS does not let this app into the local network
         double delayMs = 0, needMs = 0, outputMs = 0, roundTripMs = 0;
         uint32_t lost = 0, gaps = 0, speakers = 0;
         std::string mac;
@@ -183,6 +191,7 @@ public:
         s.connected = mConnected.load();
         s.playing = mPlaying.load();
         s.refused = mRefused.load();
+        s.blocked = mBlocked.load();
         s.delayMs = mDelayUs.load() / 1000.0;
         s.needMs = mNeedMs.load();
         s.outputMs = mAheadMs.load();
@@ -212,6 +221,8 @@ private:
     void run() {
 #ifdef __ANDROID__
         setpriority(PRIO_PROCESS, 0, -19);
+#elif defined(__APPLE__)
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
         std::vector<uint8_t> packet(2048), content(2048);
         sockaddr_in mac{};
@@ -355,7 +366,10 @@ private:
                                   sizeof info);
         }
         for (const sockaddr_in& to : mSearch) {
-            sendto(mSocket, mInit, sizeof mInit, 0, reinterpret_cast<const sockaddr*>(&to), sizeof to);
+            const bool sent =
+                    sendto(mSocket, mInit, sizeof mInit, 0, reinterpret_cast<const sockaddr*>(&to), sizeof to) >= 0;
+            // The last one is the broadcast, which needs nobody to be there.
+            mBlocked.store(!sent && (errno == EHOSTUNREACH || errno == EPERM));
         }
     }
 
@@ -551,7 +565,7 @@ private:
     std::thread mThread;
     std::atomic<bool> mStop{false}, mReady{false}, mConnected{false};
     std::atomic<int> mMode{kFast};
-    std::atomic<bool> mPlaying{false}, mRefused{false}, mIdle{false};
+    std::atomic<bool> mPlaying{false}, mRefused{false}, mBlocked{false}, mIdle{false};
     std::atomic<int> mSide{kStereo};
 
     // Set before the threads start.
